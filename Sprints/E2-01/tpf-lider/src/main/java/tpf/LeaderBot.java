@@ -15,12 +15,18 @@ import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
 import net.dv8tion.jda.api.requests.GatewayIntent;
 
 import java.util.List;
+import java.nio.file.Path;
 
 public class LeaderBot extends ListenerAdapter {
 
     private static final String ADMIN_ROLE_NAME = "admin-arquivo";
     private static final String ARCHIVE_CHANNEL_NAME = "arquivo";
     private final LeaderStore store;
+    private static volatile PubSubHub hub;
+    private static volatile ReplicaRegistry registry;
+    private static volatile Catalog catalog;
+    private static volatile ReplicatedWriter writer;
+    private static volatile HeartbeatMonitor heartbeatMonitor;
 
     public LeaderBot(LeaderStore store) {
         this.store = store;
@@ -45,11 +51,34 @@ public class LeaderBot extends ListenerAdapter {
             return;
         }
 
+        try {
+            registry = new ReplicaRegistry(store::evento);
+            catalog = new Catalog(Path.of("catalogo.txt"));
+            writer = new ReplicatedWriter(registry, catalog, wire -> {
+                int separator = wire.indexOf(';');
+                if (separator > 0 && hub != null)
+                    hub.publish(wire.substring(0, separator), wire.substring(separator + 1));
+            }, store::evento);
+            hub = new PubSubHub(Path.of("."), store::evento, writer::mensagemReplica);
+            hub.start();
+            heartbeatMonitor = new HeartbeatMonitor(registry);
+            store.onChunkSealed(writer::selado);
+        } catch (Exception e) {
+            System.err.println("ERRO ao iniciar replicação: " + e.getMessage());
+            System.exit(1);
+        }
+
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (heartbeatMonitor != null) heartbeatMonitor.close();
             try {
                 store.close();
             } catch (Exception ignored) {
                 // O processo já está a terminar.
+            }
+            if (writer != null) writer.close();
+            if (hub != null) {
+                try { hub.stop(); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
         }));
 
@@ -129,7 +158,18 @@ public class LeaderBot extends ListenerAdapter {
             }
 
             case "estado" -> {
-                event.reply("/estado recebido — ainda não implementado").queue();
+                if (registry == null || catalog == null) {
+                    event.reply("Estado de replicação indisponível").setEphemeral(true).queue();
+                    return;
+                }
+                String replicas = registry.snapshots().stream().map(r -> r.id() + ": "
+                        + r.estado() + " " + r.usados() + "/" + r.quota()
+                        + " bytes, " + catalog.contarCopias(r.id()) + " chunks no catálogo")
+                        .collect(java.util.stream.Collectors.joining("\n"));
+                if (replicas.isEmpty()) replicas = "Sem réplicas registadas.";
+                event.reply(replicas + "\nChunks: SELADO " + catalog.contarEstado("SELADO")
+                        + ", DURAVEL " + catalog.contarEstado("DURAVEL")
+                        + ", subreplicados " + catalog.contarSubreplicados()).queue();
             }
 
             case "config" -> {
@@ -164,7 +204,12 @@ public class LeaderBot extends ListenerAdapter {
             }
 
             case "replica-token" -> {
-                event.reply("/replica-token recebido — ainda não implementado").queue();
+                if (hub == null) {
+                    event.reply("Hub de réplicas indisponível").setEphemeral(true).queue();
+                } else {
+                    event.reply("Token de uso único (válido por 10 minutos):\n`"
+                            + hub.gerarToken() + "`").setEphemeral(true).queue();
+                }
             }
 
             case "replica-remover" -> {
@@ -173,7 +218,18 @@ public class LeaderBot extends ListenerAdapter {
                     event.reply("Erro: o `id` da réplica não pode estar vazio.").setEphemeral(true).queue();
                     return;
                 }
-                event.reply("/replica-remover recebido: id=" + id + " — ainda não implementado").queue();
+                if (hub == null) {
+                    event.reply("Hub de réplicas indisponível").setEphemeral(true).queue();
+                } else {
+                    try {
+                        hub.desligarReplica(id);
+                        registry.remover(id);
+                        event.reply("Réplica `" + id + "` removida. As cópias existentes não são alteradas.")
+                                .setEphemeral(true).queue();
+                    } catch (Exception e) {
+                        event.reply("Erro ao remover réplica: " + e.getMessage()).setEphemeral(true).queue();
+                    }
+                }
             }
 
             case "rajada" -> {
@@ -238,4 +294,5 @@ public class LeaderBot extends ListenerAdapter {
         }
         return false;
     }
+
 }
