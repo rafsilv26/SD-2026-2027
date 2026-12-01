@@ -1,0 +1,130 @@
+package tpf;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.util.Base64;
+import java.util.List;
+import java.util.Set;
+import java.util.ArrayList;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class ReplicationTest {
+    @TempDir Path temp;
+
+    @Test
+    void colocacaoEDeterministicaEPonderadaPeloEspaco() {
+        List<Placement.Replica> replicas = List.of(
+                new Placement.Replica("r1", 8_000_000),
+                new Placement.Replica("r2", 2_000_000),
+                new Placement.Replica("r3", 4_000_000),
+                new Placement.Replica("r4", 6_000_000));
+        List<String> primeira = Placement.choose("a".repeat(64), 1000, 3, replicas, Set.of());
+        assertEquals(primeira, Placement.choose("a".repeat(64), 1000, 3, replicas, Set.of()));
+        assertEquals(3, primeira.size());
+        if (Wire.ALFA == 1.0) {
+            long[] firstChoice = new long[4];
+            for (int i = 0; i < 10_000; i++) {
+                String chosen = Placement.choose("chunk-" + i, 1000, 1, replicas, Set.of()).get(0);
+                firstChoice[replicas.indexOf(replicas.stream()
+                        .filter(r -> r.id().equals(chosen)).findFirst().orElseThrow())]++;
+            }
+            assertTrue(firstChoice[0] > 3500 && firstChoice[0] < 4500);
+            assertTrue(firstChoice[1] > 500 && firstChoice[1] < 1500);
+        }
+    }
+
+    @Test
+    void escolhaRespeitaMargemEExclusoes() {
+        List<String> escolhidas = Placement.choose("chunk", 100, 4, List.of(
+                new Placement.Replica("adequada", 100 + Wire.MARGEM_BYTES),
+                new Placement.Replica("sem-margem", 99 + Wire.MARGEM_BYTES)),
+                Set.of("adequada"));
+        assertTrue(escolhidas.isEmpty());
+    }
+
+    @Test
+    void reservasAtomicasImpedemSobrecolocacaoEEstadosMudam() {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
+        registry.onHeartbeat("r1", 0, 150_000);
+        registry.onHeartbeat("r2", 0, 150_000);
+        long chunkSize = 80_000;
+        List<String> first = registry.reserveAndChoose("first", chunkSize, 1, Set.of());
+        List<String> second = registry.reserveAndChoose("second", chunkSize, 1, Set.of());
+        assertEquals(1, first.size());
+        assertEquals(1, second.size());
+        assertTrue(registry.reserveAndChoose("third", chunkSize, 1, Set.of()).isEmpty());
+        registry.confirmarReserva(first.get(0), chunkSize);
+        assertTrue(registry.snapshots().stream().anyMatch(s ->
+                s.id().equals(first.get(0)) && s.usados() == chunkSize && s.reservados() == 0));
+        registry.atualizarEstados(System.currentTimeMillis() + Wire.MORTA_MS + 1);
+        assertTrue(registry.snapshots().stream().allMatch(s -> s.estado() == ReplicaRegistry.Estado.MORTA));
+    }
+
+    @Test
+    void catalogoPersisteCopiasEEstadoDuravel() throws Exception {
+        Catalog catalog = new Catalog(temp.resolve("catalogo.txt"));
+        catalog.adicionar(new EntradaCatalogo("c".repeat(64), 1, 2, 4096, List.of(), "SELADO"));
+        assertTrue(catalog.confirmar("c".repeat(64), "r1", Wire.R));
+        assertTrue(catalog.confirmar("c".repeat(64), "r2", Wire.R));
+        assertEquals("DURAVEL", catalog.obter("c".repeat(64)).estado());
+        Catalog loaded = new Catalog(temp.resolve("catalogo.txt"));
+        assertEquals(List.of("r1", "r2"), loaded.copias("c".repeat(64)));
+        assertEquals(1, loaded.contarSubreplicados());
+        assertEquals(1, loaded.contarCopias("r1"));
+    }
+
+    @Test
+    void desafioEd25519VinculaIdEPrefixoAoNonce() throws Exception {
+        var pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String id = "replica";
+        String nonce = Base64.getEncoder().encodeToString(new byte[32]);
+        Signature signer = Signature.getInstance("Ed25519");
+        signer.initSign(pair.getPrivate());
+        signer.update(("tpf-registo|" + id + "|" + nonce).getBytes(StandardCharsets.UTF_8));
+        String proof = Base64.getEncoder().encodeToString(signer.sign());
+
+        PubSubHub hub = new PubSubHub(temp, ignored -> {}, (replica, message) -> {});
+        assertTrue(hub.verificarProva(id, nonce, pair.getPublic(), proof));
+        assertFalse(hub.verificarProva("outra", nonce, pair.getPublic(), proof));
+        assertFalse(hub.verificarProva(id, nonce + "alterado", pair.getPublic(), proof));
+    }
+
+    @Test
+    void escritaReplicadaSoMarcaDuravelComAcksValidos() throws Exception {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
+        for (int i = 0; i < Wire.R; i++) registry.onHeartbeat("r" + i, 0, 10_000_000);
+        Catalog catalog = new Catalog(temp.resolve("catalogo.txt"));
+        List<String> outbound = new ArrayList<>();
+        List<String> events = new ArrayList<>();
+        byte[] ciphertext = {1, 2, 3, 4};
+        String chunkId = ChunkCrypto.sha256Hex(ciphertext);
+        try (ReplicatedWriter writer = new ReplicatedWriter(registry, catalog, outbound::add, events::add)) {
+            writer.selado(new ChunkSelado(chunkId, 10, 12, ciphertext, "1;header;nonce"));
+            assertEquals(Wire.R, outbound.size());
+            String first = outbound.get(0);
+            String replicaId = first.substring(0, first.indexOf(';')).replace("tpf-r-", "");
+            writer.mensagemReplica(replicaId, "ACK;outra-replica;" + chunkId + ";" + chunkId);
+            writer.mensagemReplica(replicaId, "ACK;" + replicaId + ";" + chunkId + ";incorreto");
+            assertTrue(catalog.copias(chunkId).isEmpty());
+            writer.mensagemReplica(replicaId, "ACK;" + replicaId + ";" + chunkId + ";" + chunkId);
+            int accepted = 1;
+            for (int i = 1; i < outbound.size() && accepted < Wire.ackNecessarios(); i++) {
+                String request = outbound.get(i);
+                String otherId = request.substring(0, request.indexOf(';')).replace("tpf-r-", "");
+                writer.mensagemReplica(otherId, "ACK;" + otherId + ";" + chunkId + ";" + chunkId);
+                accepted++;
+            }
+            assertEquals(Wire.ackNecessarios(), catalog.copias(chunkId).size());
+            assertEquals("DURAVEL", catalog.obter(chunkId).estado());
+            assertTrue(events.stream().anyMatch(event -> event.equals("DURAVEL " + chunkId)));
+            assertTrue(events.stream().anyMatch(event -> event.startsWith("ACK-REJEITADO " + chunkId)));
+        }
+    }
+}
