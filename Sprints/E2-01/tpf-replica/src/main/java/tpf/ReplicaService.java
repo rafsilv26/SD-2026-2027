@@ -90,7 +90,6 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
     @Override public void onOpen(WebSocket webSocket) {
         socket = webSocket;
         authenticated = false;
-        backoff = WireConstants.BACKOFF_MIN_MS;
         evento("LIGADO");
         String ola = registered ? "OLA;" + id : "OLA;" + id + ";"
                 + Base64.getEncoder().encodeToString(keys.getPublic().getEncoded()) + ";"
@@ -242,6 +241,8 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
         Path priv = data.resolve("chave.pk8");
         Path pub = data.resolve("chave.x509");
         if (Files.exists(priv) && Files.exists(pub)) {
+            ownerOnly(priv);
+            ownerOnly(pub);
             KeyFactory factory = KeyFactory.getInstance("Ed25519");
             return new KeyPair(factory.generatePublic(new X509EncodedKeySpec(Files.readAllBytes(pub))),
                     factory.generatePrivate(new PKCS8EncodedKeySpec(Files.readAllBytes(priv))));

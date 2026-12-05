@@ -1,0 +1,64 @@
+@startuml E2_03_Criterio_06_Reservas_Atomicas
+title E2-03 — critério 6: seleção e reserva atómicas
+
+autonumber
+participant "Selagem / Writer A" as A
+participant "Selagem / Writer B" as B
+participant "ReplicaRegistry\n(monitor protegido)" as Registry
+participant "Placement" as Placement
+participant "Réplicas disponíveis" as Replicas
+participant "ReplicatedWriter" as Writer
+
+note over Registry
+  Cada chamada reserveAndChoose é sincronizada.
+  A leitura do espaço livre, a escolha e o aumento
+  de reservados acontecem dentro do mesmo lock.
+  livre efetivo = quota - usados - reservados
+end note
+
+par Dois chunks selados quase ao mesmo tempo
+  A -> Registry : reserveAndChoose(chunkA, tamanho, count, exclude)
+  activate Registry
+  Registry -> Registry : adquirir monitor
+  Registry -> Registry : calcular livre efetivo
+  Registry -> Placement : choose(candidatos, chunkA, tamanho)
+  Placement --> Registry : ids escolhidos
+  Registry -> Registry : somar tamanho a reservados
+  Registry --> A : devolver ids reservados
+  Registry -> Registry : libertar monitor
+  deactivate Registry
+else
+  B -> Registry : reserveAndChoose(chunkB, tamanho, count, exclude)
+  activate Registry
+  Registry -> Registry : aguardar monitor de A
+  Registry -> Registry : calcular livre já descontando reservas de A
+  Registry -> Placement : choose(candidatos, chunkB, tamanho)
+  Placement --> Registry : outras réplicas ou lista menor
+  Registry -> Registry : somar tamanho às novas reservas
+  Registry --> B : devolver ids reservados
+  Registry -> Registry : libertar monitor
+  deactivate Registry
+end
+
+== Resultado do STORE ==
+alt Réplica grava chunk e envia ACK válido
+  Replicas -> Writer : ACK com id autenticado e hash válido
+  Writer -> Registry : confirmarReserva(id, tamanho)
+  activate Registry
+  Registry -> Registry : reservados -= tamanho\nusados += tamanho
+  Registry --> Writer : reserva confirmada
+  deactivate Registry
+else ACK_TIMEOUT_MS expira sem ACK
+  Writer -> Registry : libertar(id, tamanho)
+  activate Registry
+  Registry -> Registry : reservados -= tamanho
+  Registry --> Writer : espaço novamente disponível
+  deactivate Registry
+end
+
+note over A,Replicas
+  Sem sincronização, A e B poderiam observar o mesmo espaço livre,
+  selecionar a mesma réplica e reservar em conjunto mais bytes do
+  que a quota disponível. O lock serializa a decisão e evita isso.
+end note
+@enduml

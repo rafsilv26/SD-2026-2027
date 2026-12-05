@@ -68,6 +68,20 @@ class ReplicationTest {
     }
 
     @Test
+    void heartbeatAtrasadoNaoReverteContabilidadeDoAck() {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
+        registry.onHeartbeat("r1", 80_000, 200_000);
+
+        assertEquals(List.of("r1"), registry.reserveAndChoose("chunk", 1_000, 1, Set.of()));
+        registry.confirmarReserva("r1", 1_000);
+        registry.onHeartbeat("r1", 80_000, 200_000);
+
+        assertEquals(81_000, registry.snapshots().get(0).usados());
+        assertThrows(IllegalArgumentException.class,
+                () -> registry.onHeartbeat("r1", 200_001, 200_000));
+    }
+
+    @Test
     void catalogoPersisteCopiasEEstadoDuravel() throws Exception {
         Catalog catalog = new Catalog(temp.resolve("catalogo.txt"));
         catalog.adicionar(new EntradaCatalogo("c".repeat(64), 1, 2, 4096, List.of(), "SELADO"));

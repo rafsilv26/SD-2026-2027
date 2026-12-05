@@ -25,8 +25,11 @@ public final class ReplicaRegistry {
     public ReplicaRegistry(Consumer<String> logger) { this.logger = logger; }
 
     public synchronized void onHeartbeat(String id, long usados, long quota) {
+        if (usados < 0 || quota < 0 || usados > quota) {
+            throw new IllegalArgumentException("Heartbeat com ocupação ou quota inválida");
+        }
         Replica r = replicas.computeIfAbsent(id, key -> { Replica v = new Replica(); v.id = key; return v; });
-        r.usados = usados;
+        r.usados = Math.max(r.usados, usados);
         r.quota = quota;
         r.ultimoHeartbeat = System.currentTimeMillis();
         mudarEstado(r, Estado.VIVA);

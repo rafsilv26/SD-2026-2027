@@ -146,10 +146,10 @@ o scheduler de heartbeat lê os contadores voláteis.
 
 - **Token e Ed25519:** o token prova autorização inicial para inscrever uma
   chave; Ed25519 prova posse da chave nas ligações seguintes. Quem intercetar o
-  token dentro da validade pode tentar registá-lo primeiro, mas ainda precisa
-  de   pode registar uma chave pública controlada pelo atacante primeiro e consumir
-  o token, impedindo o registo pretendido; após uso ou expiração deixa de ser
-  aceite. A entrega do token deve, portanto, usar um canal confiável.
+  token dentro da validade pode registar primeiro uma chave pública controlada
+  pelo atacante e consumir o token, impedindo o registo pretendido. Após uso ou
+  expiração, deixa de ser aceite. A entrega do token deve, portanto, usar um
+  canal confiável.
 - **Prefixo e id assinados:** impedem reutilizar uma assinatura noutro protocolo
   e vinculam a prova ao identificador autenticado, além de ao nonce.
 - **Escolha e reserva atómicas:** sem a secção crítica, dois chunks podem ler a
@@ -168,3 +168,11 @@ o scheduler de heartbeat lê os contadores voláteis.
   estarem integralmente instalados no nome definitivo.
 - **ID autenticado:** o líder confia na identidade da sessão Ed25519, não num
   campo livre fornecido pelo cliente, e assim impede ACK em nome de outra réplica.
+
+### Diagramas PlantUML do E2-03
+
+- `E2-03-Login-Ed25519.puml` — token, registo inicial, desafio-resposta e reconexão.
+- `E2-03-Escrita-Replicada.puml` — selagem, colocação, STORE, ACK e quórum.
+- `E2-03-Heartbeat-Colocacao.puml` — heartbeats, estados e reservas de capacidade.
+- `E2-03-Arquitetura-Classes.puml` — classes e relações entre líder e réplica.
+- `E2-03-Comandos-Discord.puml` — comandos administrativos de tokens, estado e remoção.

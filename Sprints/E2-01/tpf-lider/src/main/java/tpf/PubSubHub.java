@@ -55,12 +55,14 @@ public final class PubSubHub extends WebSocketServer {
 
     public String gerarToken() {
         long agora = System.currentTimeMillis();
-        tokens.entrySet().removeIf(entry -> agora - entry.getValue() >= Wire.TOKEN_VALIDADE_MS);
-        byte[] raw = new byte[32];
-        random.nextBytes(raw);
-        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
-        tokens.put(token, agora);
-        return token;
+        synchronized (tokens) {
+            tokens.entrySet().removeIf(entry -> agora - entry.getValue() >= Wire.TOKEN_VALIDADE_MS);
+            byte[] raw = new byte[32];
+            random.nextBytes(raw);
+            String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+            tokens.put(token, agora);
+            return token;
+        }
     }
 
     @Override public void onOpen(WebSocket conn, ClientHandshake handshake) {
@@ -90,18 +92,21 @@ public final class PubSubHub extends WebSocketServer {
                     return;
                 }
                 if (s.novoRegisto) {
-                    Long tokenCriado = tokens.get(s.token);
-                    if (tokenCriado == null || System.currentTimeMillis() - tokenCriado >= Wire.TOKEN_VALIDADE_MS) {
-                        tokens.remove(s.token);
-                        erro(conn, "token inválido, usado ou expirado");
-                        return;
-                    }
-                    synchronized (chaves) {
-                        if (chaves.containsKey(s.id)) { erro(conn, "id já registado"); return; }
-                        chaves.put(s.id, s.chave);
-                        try { gravarChaves(); }
-                        catch (IOException e) { chaves.remove(s.id); throw e; }
-                        tokens.remove(s.token);
+                    synchronized (tokens) {
+                        Long tokenCriado = tokens.get(s.token);
+                        if (tokenCriado == null
+                                || System.currentTimeMillis() - tokenCriado >= Wire.TOKEN_VALIDADE_MS) {
+                            tokens.remove(s.token);
+                            erro(conn, "token inválido, usado ou expirado");
+                            return;
+                        }
+                        synchronized (chaves) {
+                            if (chaves.containsKey(s.id)) { erro(conn, "id já registado"); return; }
+                            chaves.put(s.id, s.chave);
+                            try { gravarChaves(); }
+                            catch (IOException e) { chaves.remove(s.id); throw e; }
+                            tokens.remove(s.token);
+                        }
                     }
                 }
                 s.estado = EstadoLigacao.AUTENTICADA;
