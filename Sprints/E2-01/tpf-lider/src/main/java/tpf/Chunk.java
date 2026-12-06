@@ -68,7 +68,7 @@ public final class Chunk implements AutoCloseable {
         }
 
         byte[] plaintext = serializar(records);
-        Sealed sealed = ChunkCrypto.seal(plaintext, masterKey);
+        Sealed sealed = ChunkCrypto.sealChunk(plaintext, masterKey);
         Path bin = selados.resolve(sealed.chunkId() + ".bin");
         Path binTmp = Files.createTempFile(selados, sealed.chunkId(), ".bin.tmp");
         Files.write(binTmp, sealed.ciphertext(), StandardOpenOption.TRUNCATE_EXISTING);

@@ -211,11 +211,15 @@ catálogo são refletidos no evento `REMOVIDO`.
 `/recuperar <de> <ate>` pede os chunks apenas às réplicas, ordenadas pelo
 heartbeat mais recente. Cada resposta é validada pelo SHA-256 antes de
 `ChunkCrypto.open` validar a tag GCM; uma falha tenta a cópia seguinte e gera
-`INTEGRIDADE`. Na recuperação total, o líder recolhe manifestos durante
+`INTEGRIDADE`, incluindo falhas de autenticação GCM (por exemplo, cabeçalho
+alterado ou chave errada). Na recuperação total, o líder recolhe manifestos durante
 `ESPERA_MANIFESTO_MS`, ignora hashes/tags inválidos e escolhe a versão mais
 alta válida. Aplica inventários, recupera os chunks, e substitui
 `registos.log` e `catalogo.txt` atomicamente. Após o último LSN recuperado, a
-numeração prossegue no seguinte.
+numeração prossegue no seguinte. Se um chunk do manifesto não existir em
+nenhuma réplica ou não autenticar, os seus LSN são registados como perda, a
+entrada irrecuperável é retirada do catálogo e os restantes registos são
+persistidos; a recuperação total não aborta por causa dessa lacuna.
 
 A janela nominal de perda é `SELAGEM_MS + ACK_TIMEOUT_MS`: com os valores
 base de 5000 ms e 4000 ms, cerca de 9 s. Inclui os registos ainda no chunk
@@ -272,9 +276,27 @@ e persistir a entrada. Assim, não observa a entrada a meio da atualização.
 
 ### Experiências e secção 13
 
-As experiências exigem quatro réplicas, processos Discord e falhas injetadas.
-Não foram executadas nesta implementação; os resultados abaixo ficam
-explicitamente pendentes e não devem ser interpretados como medições.
+#### Falhas injetadas
+
+As falhas são ativadas individualmente com `-Dtpf.falhaN=true`. As falhas 1,
+2, 4, 5 e 6 são ativadas no processo líder; a Falha 3 é ativada no processo da
+réplica que se pretende terminar. São apenas instrumentação de ensaio e não
+devem ser usadas numa execução normal.
+
+| Propriedade | Efeito injetado |
+|---|---|
+| `tpf.falha1` | Desativa a contabilização de reservas de espaço antes do ACK, permitindo sobrecolocação concorrente. |
+| `tpf.falha2` | Calcula o `chunkId` do chunk selado sobre o texto em claro, em vez do texto cifrado. |
+| `tpf.falha3` | A réplica envia ACK depois da validação e antes de gravar; terminar o processo imediatamente após `FALHA3_ACK_ANTES_GRAVACAO` torna a falha reproduzível. |
+| `tpf.falha4` | O reconciliador conta apenas réplicas `VIVA`, ignorando cópias em `SUSPEITA`. |
+| `tpf.falha5` | A recuperação total pára no primeiro manifesto válido recebido, em vez de aguardar e comparar as versões. |
+| `tpf.falha6` | Usa nonce GCM de 12 bytes a zero para todos os chunks. |
+
+As experiências de aceitação ainda exigem quatro réplicas em processos
+independentes, os comandos Discord e interrupções controladas (`kill -9`,
+`kill -STOP`/`kill -CONT`). Não foram executadas nesta implementação; os
+resultados abaixo ficam explicitamente pendentes e não devem ser interpretados
+como medições.
 
 | Ensaio | Métricas/resultados |
 |---|---|

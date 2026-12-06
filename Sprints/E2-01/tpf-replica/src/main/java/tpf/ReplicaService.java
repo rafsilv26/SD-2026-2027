@@ -436,6 +436,11 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
                 evento("ERRO hash inválido " + chunkId);
                 return;
             }
+            if (Boolean.getBoolean("tpf.falha3")) {
+                publicar("ACK;" + id + ";" + chunkId + ";" + ChunkHash.sha256(bin));
+                evento("FALHA3_ACK_ANTES_GRAVACAO " + chunkId);
+                return;
+            }
             Path binTmp = Files.createTempFile(data, chunkId, ".bin.tmp");
             Path hdrTmp = Files.createTempFile(data, chunkId, ".hdr.tmp");
             boolean binInstalled = false;

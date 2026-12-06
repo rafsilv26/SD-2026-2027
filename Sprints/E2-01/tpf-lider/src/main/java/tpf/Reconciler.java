@@ -89,12 +89,11 @@ public final class Reconciler implements AutoCloseable {
 
     public void repararSubreplicados() throws Exception {
         List<EntradaCatalogo> ordered = new ArrayList<>(catalog.entradas());
-        ordered.sort(Comparator.comparingInt(e -> catalog.copiasNaoMortas(
-                e.chunkId(), registry).size()));
+        ordered.sort(Comparator.comparingInt(e -> copiasContabilizadas(e).size()));
         int repairedChunks = 0;
         for (EntradaCatalogo entry : ordered) {
             if (repairedChunks >= Wire.REPARACOES_POR_RONDA) break;
-            List<String> copies = catalog.copiasNaoMortas(entry.chunkId(), registry);
+            List<String> copies = copiasContabilizadas(entry);
             Set<String> excluded = new HashSet<>(entry.replicas());
             Set<String> pending = writer.replicasPendentes(entry.chunkId());
             excluded.addAll(pending);
@@ -118,6 +117,11 @@ public final class Reconciler implements AutoCloseable {
             }
             repairedChunks++;
         }
+    }
+
+    private List<String> copiasContabilizadas(EntradaCatalogo entry) {
+        return FalhasTeste.copiasContabilizadas(
+                catalog.copiasNaoMortas(entry.chunkId(), registry), registry);
     }
 
     private ChunkSelado obterChunk(EntradaCatalogo entry, List<String> copies) throws Exception {

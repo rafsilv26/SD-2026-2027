@@ -54,7 +54,8 @@ public final class ReplicaRegistry {
                 .map(r -> new Placement.Replica(r.id, r.quota - r.usados - r.reservados))
                 .toList();
         List<String> escolhidas = Placement.choose(chunkId, tamanho, count, candidatos, exclude);
-        escolhidas.forEach(id -> replicas.get(id).reservados += tamanho);
+        if (!FalhasTeste.ativa(1))
+            escolhidas.forEach(id -> replicas.get(id).reservados += tamanho);
         return escolhidas;
     }
 

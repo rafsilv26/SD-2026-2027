@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import javax.crypto.AEADBadTagException;
 
 public final class Recovery {
     public record Resultado(List<Registo> registos, List<String> replicas, List<String> falhas,
@@ -72,10 +73,6 @@ public final class Recovery {
                     break;
                 } catch (Exception e) {
                     String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                    if (message.contains("integridade") || message.contains("GCM")
-                            || message.contains("tag")) {
-                        logger.accept("INTEGRIDADE;" + entry.chunkId() + ";" + replica);
-                    }
                     failures.add(entry.chunkId() + "=" + replica + ":" + message);
                 }
             }
@@ -104,14 +101,21 @@ public final class Recovery {
         return inicio == fim ? Long.toString(inicio) : inicio + "-" + fim;
     }
 
-    private List<Registo> decode(String chunkId, Wire.Data data) throws Exception {
+    List<Registo> decode(String chunkId, Wire.Data data) throws Exception {
         if (!chunkId.equals(data.chunkId())
                 || !ChunkCrypto.sha256Hex(data.dados()).equals(chunkId)) {
-            throw new IOException("falha de integridade: hash do chunk incorreto");
+            logger.accept("INTEGRIDADE;" + chunkId + ";" + data.replica());
+            throw new IntegridadeException("hash do chunk incorreto");
         }
         Sealed sealed = new Sealed(data.dados(), chunkId, data.salt(), data.nonce(),
                 data.versaoChave());
-        byte[] plaintext = ChunkCrypto.open(sealed, masterKey);
+        byte[] plaintext;
+        try {
+            plaintext = ChunkCrypto.open(sealed, masterKey);
+        } catch (AEADBadTagException | IllegalArgumentException e) {
+            logger.accept("INTEGRIDADE;" + chunkId + ";" + data.replica());
+            throw new IntegridadeException("autenticação do chunk falhou", e);
+        }
         return Chunk.ler(plaintext);
     }
 
@@ -135,11 +139,12 @@ public final class Recovery {
                 Sealed sealed = new Sealed(manifest.dados(), manifest.chunkId(), manifest.salt(),
                         manifest.nonce(), manifest.versaoChave());
                 byte[] plaintext = ChunkCrypto.open(sealed, masterKey);
-                if (manifest.versao() <= highestVersion) continue;
+                if (!aceitarVersaoManifesto(highestVersion, manifest.versao())) continue;
                 Catalog candidate = new Catalog(base.resolve("catalogo-recuperado.tmp"));
                 candidate.deManifesto(plaintext);
                 recoveredCatalog = candidate;
                 highestVersion = manifest.versao();
+                if (FalhasTeste.ativa(5)) break;
             } catch (Exception e) {
                 logger.accept("MANIFESTO_INVALIDO " + response.getKey() + " " + e.getMessage());
             }
@@ -173,13 +178,36 @@ public final class Recovery {
         long from = entries.stream().mapToLong(EntradaCatalogo::lsnDe).min().orElse(1);
         long to = entries.stream().mapToLong(EntradaCatalogo::lsnAte).max().orElse(0);
         Resultado result = recuperarComDetalhes(from, to);
-        if (!result.lsnEmFalta().isEmpty()) {
-            throw new IOException("Recuperação incompleta; LSN em falta: "
-                    + String.join(", ", result.lsnEmFalta()));
+        guardarRecuperacaoTotal(from, to, result);
+        return result.registos();
+    }
+
+    static boolean aceitarVersaoManifesto(long atual, long recebida) {
+        return recebida > atual && (atual < 0 || !FalhasTeste.ativa(5));
+    }
+
+    void guardarRecuperacaoTotal(long from, long to, Resultado result) throws IOException {
+        List<String> chunksRecovered = result.replicas().stream()
+                .map(source -> source.substring(0, source.indexOf('='))).distinct().toList();
+        List<EntradaCatalogo> retained = catalog.entradas().stream()
+                .filter(entry -> chunksRecovered.contains(entry.chunkId())).toList();
+        List<String> lostChunks = catalog.entradas().stream()
+                .filter(entry -> !chunksRecovered.contains(entry.chunkId()))
+                .map(entry -> entry.chunkId() + ";" + entry.lsnDe() + ";" + entry.lsnAte())
+                .toList();
+        if (!lostChunks.isEmpty()) {
+            catalog.substituirTudo(retained);
+            lostChunks.forEach(chunk -> logger.accept("PERDA_RECUPERACAO;" + chunk));
         }
         writeRecords(result.registos());
+        if (!result.lsnEmFalta().isEmpty())
+            logger.accept("LSN_EM_FALTA " + String.join(",", result.lsnEmFalta()));
         logger.accept("RECUPERADO;" + from + ";" + to + ";" + result.registos().size());
-        return result.registos();
+    }
+
+    private static final class IntegridadeException extends IOException {
+        IntegridadeException(String message) { super(message); }
+        IntegridadeException(String message, Throwable cause) { super(message, cause); }
     }
 
     private void writeRecords(List<Registo> records) throws IOException {

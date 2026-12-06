@@ -40,11 +40,22 @@ public final class ChunkCrypto {
     public static Sealed seal(byte[] plaintext, byte[] masterKey) throws Exception {
         byte[] salt = randomBytes(32);
         byte[] nonce = randomBytes(12);
-        return seal(plaintext, masterKey, salt, nonce, Wire.KEY_VERSION);
+        return seal(plaintext, masterKey, salt, nonce, Wire.KEY_VERSION, false);
+    }
+
+    public static Sealed sealChunk(byte[] plaintext, byte[] masterKey) throws Exception {
+        byte[] salt = randomBytes(32);
+        byte[] nonce = FalhasTeste.ativa(6) ? new byte[12] : randomBytes(12);
+        return seal(plaintext, masterKey, salt, nonce, Wire.KEY_VERSION, true);
     }
 
     public static Sealed seal(byte[] plaintext, byte[] masterKey, byte[] salt,
                               byte[] nonce, int keyVersion) throws Exception {
+        return seal(plaintext, masterKey, salt, nonce, keyVersion, false);
+    }
+
+    private static Sealed seal(byte[] plaintext, byte[] masterKey, byte[] salt,
+                               byte[] nonce, int keyVersion, boolean chunk) throws Exception {
         if (salt.length != 32 || nonce.length != 12) {
             throw new IllegalArgumentException("salt ou nonce com tamanho inválido");
         }
@@ -61,8 +72,9 @@ public final class ChunkCrypto {
         byte[] ciphertext = cipher.doFinal(plaintext);
         Arrays.fill(dek, (byte) 0);
 
-        return new Sealed(ciphertext,
-                sha256Hex(ciphertext), salt, nonce, keyVersion);
+        String chunkId = chunk && FalhasTeste.ativa(2)
+                ? sha256Hex(plaintext) : sha256Hex(ciphertext);
+        return new Sealed(ciphertext, chunkId, salt, nonce, keyVersion);
     }
 
     public static byte[] open(Sealed sealed, byte[] masterKey) throws Exception {

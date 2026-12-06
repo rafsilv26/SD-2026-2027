@@ -68,6 +68,38 @@ class ReplicationTest {
     }
 
     @Test
+    void falha1DesativaReservaDeCapacidade() {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
+        registry.onHeartbeat("r1", 0, 150_000);
+        System.setProperty("tpf.falha1", "true");
+        try {
+            assertEquals(List.of("r1"),
+                    registry.reserveAndChoose("mesmo-chunk", 60_000, 1, Set.of()));
+            assertEquals(List.of("r1"),
+                    registry.reserveAndChoose("mesmo-chunk", 60_000, 1, Set.of()));
+            assertEquals(0, registry.snapshots().get(0).reservados());
+        } finally {
+            System.clearProperty("tpf.falha1");
+        }
+    }
+
+    @Test
+    void falha4IgnoraReplicaSuspeitaNaContagem() {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
+        registry.onHeartbeat("r1", 0, 100_000);
+        registry.atualizarEstados(System.currentTimeMillis() + Wire.SUSPEITA_MS);
+        try {
+            assertEquals(ReplicaRegistry.Estado.SUSPEITA, registry.estado("r1"));
+            assertEquals(List.of("r1"), FalhasTeste.copiasContabilizadas(
+                    List.of("r1"), registry));
+            System.setProperty("tpf.falha4", "true");
+            assertTrue(FalhasTeste.copiasContabilizadas(List.of("r1"), registry).isEmpty());
+        } finally {
+            System.clearProperty("tpf.falha4");
+        }
+    }
+
+    @Test
     void heartbeatAtrasadoNaoReverteContabilidadeDoAck() {
         ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
         registry.onHeartbeat("r1", 80_000, 200_000);
@@ -158,6 +190,97 @@ class ReplicationTest {
 
         assertTrue(result.registos().isEmpty());
         assertEquals(List.of("4-8"), result.lsnEmFalta());
+    }
+
+    @Test
+    void recuperacaoTotalPersisteRegistosDisponiveisMesmoComLacunas() throws Exception {
+        Catalog catalog = new Catalog(temp.resolve("catalogo-total.txt"));
+        String recoveredId = "a".repeat(64);
+        String lostId = "b".repeat(64);
+        catalog.adicionar(new EntradaCatalogo(recoveredId, 1, 1, 100, List.of("r1"), "SELADO"));
+        catalog.adicionar(new EntradaCatalogo(lostId, 2, 2, 100, List.of(), "SELADO"));
+        List<String> events = new ArrayList<>();
+        Recovery recovery = new Recovery(temp, catalog, new ReplicaRegistry(ignored -> {}),
+                new ReplicaProtocol(), null, new byte[32], events::add);
+        Recovery.Resultado result = new Recovery.Resultado(
+                List.of(new Registo(1, 123, "autor", "canal", "texto")),
+                List.of(recoveredId + "=r1"), List.of(), List.of("2"));
+
+        recovery.guardarRecuperacaoTotal(1, 2, result);
+
+        assertTrue(Files.readString(temp.resolve("registos.log")).contains(
+                Base64.getEncoder().encodeToString("autor".getBytes(StandardCharsets.UTF_8))));
+        assertEquals(List.of(recoveredId), catalog.entradas().stream()
+                .map(EntradaCatalogo::chunkId).toList());
+        assertTrue(events.stream().anyMatch(e -> e.startsWith("PERDA_RECUPERACAO;" + lostId)));
+        assertTrue(events.stream().anyMatch(e -> e.equals("RECUPERADO;1;2;1")));
+    }
+
+    @Test
+    void gcmInvalidoRegistaIntegridadeMesmoSemFalhaDeHash() throws Exception {
+        byte[] key = new byte[32];
+        byte[] plaintext = Chunk.serializar(List.of(new Registo(1, 123, "autor", "canal", "texto")));
+        Sealed sealed = ChunkCrypto.seal(plaintext, key);
+        byte[] wrongNonce = sealed.nonce().clone();
+        wrongNonce[0] ^= 1;
+        List<String> events = new ArrayList<>();
+        Recovery recovery = new Recovery(temp, new Catalog(temp.resolve("integridade.txt")),
+                new ReplicaRegistry(ignored -> {}), new ReplicaProtocol(), null, key, events::add);
+
+        assertThrows(Exception.class, () -> recovery.decode(sealed.chunkId(),
+                new Wire.Data("r1", "p1", sealed.chunkId(), sealed.keyVersion(),
+                        sealed.salt(), wrongNonce, sealed.ciphertext())));
+        byte[] wrongSalt = sealed.salt().clone();
+        wrongSalt[0] ^= 1;
+        assertThrows(Exception.class, () -> recovery.decode(sealed.chunkId(),
+                new Wire.Data("r2", "p2", sealed.chunkId(), sealed.keyVersion(),
+                        wrongSalt, sealed.nonce(), sealed.ciphertext())));
+        byte[] wrongKey = key.clone();
+        wrongKey[0] ^= 1;
+        Recovery wrongKeyRecovery = new Recovery(temp,
+                new Catalog(temp.resolve("integridade-chave.txt")),
+                new ReplicaRegistry(ignored -> {}), new ReplicaProtocol(), null,
+                wrongKey, events::add);
+        assertThrows(Exception.class, () -> wrongKeyRecovery.decode(sealed.chunkId(),
+                new Wire.Data("r3", "p3", sealed.chunkId(), sealed.keyVersion(),
+                        sealed.salt(), sealed.nonce(), sealed.ciphertext())));
+        assertTrue(events.contains("INTEGRIDADE;" + sealed.chunkId() + ";r1"));
+        assertTrue(events.contains("INTEGRIDADE;" + sealed.chunkId() + ";r2"));
+        assertTrue(events.contains("INTEGRIDADE;" + sealed.chunkId() + ";r3"));
+    }
+
+    @Test
+    void falhas2E6AlteramHashENonceDosChunks() throws Exception {
+        byte[] plaintext = "teste de falhas".getBytes(StandardCharsets.UTF_8);
+        byte[] key = new byte[32];
+        System.setProperty("tpf.falha2", "true");
+        try {
+            Sealed sealed = ChunkCrypto.sealChunk(plaintext, key);
+            assertEquals(ChunkCrypto.sha256Hex(plaintext), sealed.chunkId());
+            assertNotEquals(ChunkCrypto.sha256Hex(sealed.ciphertext()), sealed.chunkId());
+        } finally {
+            System.clearProperty("tpf.falha2");
+        }
+        System.setProperty("tpf.falha6", "true");
+        try {
+            Sealed sealed = ChunkCrypto.sealChunk(plaintext, key);
+            assertArrayEquals(new byte[12], sealed.nonce());
+        } finally {
+            System.clearProperty("tpf.falha6");
+        }
+    }
+
+    @Test
+    void falha5FazRecuperacaoPararNaPrimeiraVersaoValida() {
+        assertTrue(Recovery.aceitarVersaoManifesto(-1, 1));
+        assertTrue(Recovery.aceitarVersaoManifesto(1, 2));
+        System.setProperty("tpf.falha5", "true");
+        try {
+            assertTrue(Recovery.aceitarVersaoManifesto(-1, 1));
+            assertFalse(Recovery.aceitarVersaoManifesto(1, 2));
+        } finally {
+            System.clearProperty("tpf.falha5");
+        }
     }
 
     @Test
