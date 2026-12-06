@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.nio.channels.FileChannel;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -13,6 +15,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
@@ -35,6 +38,7 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
     private volatile boolean authenticated;
     private volatile boolean registered;
     private volatile long usados;
+    private volatile long manifestoVersion = -1;
     private volatile long backoff = WireConstants.BACKOFF_MIN_MS;
     private volatile String token;
     private volatile CompletableFuture<WebSocket> connecting;
@@ -69,13 +73,15 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
         this.keys = carregarOuCriarChaves();
         this.registered = Files.exists(data.resolve("registado"));
         this.usados = calcularUsados();
+        this.manifestoVersion = carregarVersaoManifesto();
         if (WireConstants.PERIODO_HB_MS <= 0 || WireConstants.BACKOFF_MIN_MS <= 0
                 || WireConstants.BACKOFF_MAX_MS < WireConstants.BACKOFF_MIN_MS)
             throw new IllegalArgumentException("Parâmetros tpf.* inválidos");
         scheduler.scheduleAtFixedRate(() -> {
             WebSocket ws = socket;
             if (authenticated && ws != null && !ws.isOutputClosed())
-                ws.sendText("PUB;tpf-lider;HB;" + id + ";" + usados + ";" + quota, true);
+                ws.sendText("PUB;tpf-lider;HB;" + id + ";" + usados + ";" + quota + ";"
+                        + Math.max(0, manifestoVersion), true);
         }, 0, WireConstants.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
     }
 
@@ -131,7 +137,7 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
         } else if (message.startsWith("PUB;")) {
             String[] fields = message.split(";", 3);
             if (fields.length == 3 && (fields[1].equals("tpf-r-" + id) || fields[1].equals("tpf-ctl"))) {
-                if (fields[2].startsWith("STORE;")) processarStore(fields[2]);
+                processarComando(fields[2]);
             }
         }
         ws.request(1);
@@ -160,11 +166,247 @@ public final class ReplicaService implements WebSocket.Listener, AutoCloseable {
 
     private void publicarInventario() {
         try (var files = Files.list(data)) {
-            String ids = files.filter(p -> p.getFileName().toString().endsWith(".bin"))
-                    .map(p -> p.getFileName().toString().replaceFirst("\\.bin$", ""))
+            String ids = files.map(p -> p.getFileName().toString())
+                    .filter(name -> name.matches("[0-9a-f]{64}\\.bin"))
+                    .map(name -> name.substring(0, name.length() - 4))
                     .sorted().collect(java.util.stream.Collectors.joining(","));
             publicar("INVENTARIO;" + id + ";" + ids);
         } catch (IOException e) { evento("ERRO inventário: " + e.getMessage()); }
+    }
+
+    private void processarComando(String wire) {
+        String[] fields = wire.split(";", -1);
+        switch (fields[0]) {
+            case "STORE" -> processarStore(wire);
+            case "FETCH" -> processarFetch(fields);
+            case "DELETE" -> processarDelete(fields);
+            case "MANIFESTO" -> processarManifesto(fields);
+            case "MANIFESTO?" -> processarConsultaManifesto(fields);
+            case "INVENTARIO?" -> processarConsultaInventario(fields);
+            case "POSSE?" -> processarConsultaPosse(fields);
+            default -> {
+            }
+        }
+    }
+
+    private synchronized void processarFetch(String[] fields) {
+        if (fields.length != 3 || !campoWireValido(fields[1]) || !chunkIdValido(fields[2])) {
+            evento("ERRO FETCH inválido");
+            return;
+        }
+        String chunkId = fields[2];
+        try {
+            Path binPath = data.resolve(chunkId + ".bin");
+            Path hdrPath = data.resolve(chunkId + ".hdr");
+            if (!Files.isRegularFile(binPath) || !Files.isRegularFile(hdrPath)) {
+                evento("FETCH indisponível " + chunkId);
+                return;
+            }
+            String[] header = Files.readString(hdrPath, StandardCharsets.UTF_8).split(";", -1);
+            if (header.length != 3) throw new IOException("cabeçalho inválido");
+            byte[] encrypted = Files.readAllBytes(binPath);
+            publicar("DATA;" + id + ";" + fields[1] + ";" + chunkId + ";" + header[0] + ";"
+                    + header[1] + ";" + header[2] + ";" + Base64.getEncoder().encodeToString(encrypted));
+            evento("FETCH " + chunkId);
+        } catch (Exception e) {
+            evento("ERRO FETCH " + chunkId + ": " + e.getMessage());
+        }
+    }
+
+    private synchronized void processarDelete(String[] fields) {
+        if (fields.length != 2 || !chunkIdValido(fields[1])) {
+            evento("ERRO DELETE inválido");
+            return;
+        }
+        String chunkId = fields[1];
+        Path binPath = data.resolve(chunkId + ".bin");
+        Path hdrPath = data.resolve(chunkId + ".hdr");
+        long binSize = 0;
+        boolean binDeleted = false;
+        try {
+            if (Files.exists(binPath)) binSize = Files.size(binPath);
+            binDeleted = Files.deleteIfExists(binPath);
+            if (binDeleted) usados = Math.max(0, usados - binSize);
+            boolean hdrDeleted = Files.deleteIfExists(hdrPath);
+            if (binDeleted || hdrDeleted) evento("REMOVIDO " + chunkId);
+            else evento("REMOVIDO inexistente " + chunkId);
+        } catch (IOException e) {
+            if (!binDeleted && !Files.exists(binPath) && binSize > 0)
+                usados = Math.max(0, usados - binSize);
+            evento("ERRO DELETE " + chunkId + ": " + e.getMessage());
+        }
+    }
+
+    private synchronized void processarManifesto(String[] fields) {
+        try {
+            validarManifesto(fields);
+            long version = Long.parseLong(fields[1]);
+            if (version <= manifestoVersion) {
+                evento("MANIFESTO ignorado versão " + version);
+                return;
+            }
+            Path manifestoPath = data.resolve("manifesto.bin");
+            byte[] content = String.join(";", fields).getBytes(StandardCharsets.UTF_8);
+            writeAtomically(manifestoPath, content);
+            manifestoVersion = version;
+            evento("MANIFESTO " + version);
+        } catch (Exception e) {
+            evento("ERRO MANIFESTO: " + e.getMessage());
+        }
+    }
+
+    private synchronized void processarConsultaManifesto(String[] fields) {
+        if (fields.length != 2 || !campoWireValido(fields[1])) {
+            evento("ERRO MANIFESTO? inválido");
+            return;
+        }
+        Path manifestoPath = data.resolve("manifesto.bin");
+        try {
+            if (!Files.isRegularFile(manifestoPath)) {
+                evento("MANIFESTO indisponível pedido " + fields[1]);
+                return;
+            }
+            String manifesto = Files.readString(manifestoPath, StandardCharsets.UTF_8);
+            validarManifesto(manifesto.split(";", -1));
+            publicar(manifesto);
+            evento("MANIFESTO? " + fields[1]);
+        } catch (Exception e) {
+            evento("ERRO MANIFESTO? " + e.getMessage());
+        }
+    }
+
+    private synchronized void processarConsultaInventario(String[] fields) {
+        if (fields.length != 2 || !campoWireValido(fields[1])) {
+            evento("ERRO INVENTARIO? inválido");
+            return;
+        }
+        try {
+            java.util.List<String> ids;
+            try (var paths = Files.list(data)) {
+                ids = paths.map(p -> p.getFileName().toString())
+                        .filter(name -> name.matches("[0-9a-f]{64}\\.bin"))
+                        .map(name -> name.substring(0, name.length() - 4))
+                        .sorted().toList();
+            }
+            publicar("INVENTARIO;" + id + ";" + fields[1] + ";" + ids.size() + ";"
+                    + String.join(",", ids));
+            evento("INVENTARIO? " + fields[1]);
+        } catch (IOException e) {
+            evento("ERRO INVENTARIO? " + e.getMessage());
+        }
+    }
+
+    private synchronized void processarConsultaPosse(String[] fields) {
+        if (fields.length != 6 || !campoWireValido(fields[1]) || !chunkIdValido(fields[2])
+                || !campoWireValido(fields[5])) {
+            evento("ERRO POSSE? inválido");
+            return;
+        }
+        try {
+            long inicio = Long.parseLong(fields[3]);
+            long comprimento = Long.parseLong(fields[4]);
+            if (inicio < 0 || comprimento < 0) throw new IllegalArgumentException("intervalo negativo");
+            Path binPath = data.resolve(fields[2] + ".bin");
+            if (!Files.isRegularFile(binPath)) {
+                evento("POSSE indisponível " + fields[2]);
+                return;
+            }
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] nonce = Base64.getDecoder().decode(fields[5]);
+            if (nonce.length == 0) throw new IllegalArgumentException("nonce vazio");
+            digest.update(nonce);
+            try (FileChannel channel = FileChannel.open(binPath, StandardOpenOption.READ)) {
+                long size = channel.size();
+                if (inicio > size || comprimento > size - inicio)
+                    throw new IllegalArgumentException("intervalo fora do chunk");
+                channel.position(inicio);
+                ByteBuffer buffer = ByteBuffer.allocate(8192);
+                long remaining = comprimento;
+                while (remaining > 0) {
+                    buffer.clear();
+                    buffer.limit((int) Math.min(buffer.capacity(), remaining));
+                    int count = channel.read(buffer);
+                    if (count < 0) throw new IOException("chunk truncado");
+                    if (count == 0) continue;
+                    digest.update(buffer.array(), 0, count);
+                    remaining -= count;
+                }
+            }
+            publicar("POSSE;" + id + ";" + fields[1] + ";" + java.util.HexFormat.of().formatHex(digest.digest()));
+            evento("POSSE? " + fields[2]);
+        } catch (Exception e) {
+            evento("ERRO POSSE?: " + e.getMessage());
+        }
+    }
+
+    private void validarManifesto(String[] fields) throws Exception {
+        if (fields.length != 7 || !fields[0].equals("MANIFESTO")
+                || !numeroNaoNegativo(fields[1]) || !chunkIdValido(fields[2])
+                || !inteiroNaoNegativo(fields[3]))
+            throw new IllegalArgumentException("campos inválidos");
+        validarBase64(fields[4]);
+        validarBase64(fields[5]);
+        validarBase64(fields[6]);
+    }
+
+    private void validarHeader(String[] header) throws Exception {
+        if (header.length != 3 || !inteiroNaoNegativo(header[0]))
+            throw new IllegalArgumentException("cabeçalho inválido");
+        validarBase64(header[1]);
+        validarBase64(header[2]);
+    }
+
+    private void validarBase64(String value) {
+        if (value.isEmpty() || Base64.getDecoder().decode(value).length == 0)
+            throw new IllegalArgumentException("campo Base64 vazio");
+    }
+
+    private boolean numeroNaoNegativo(String value) {
+        try {
+            return Long.parseLong(value) >= 0;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private boolean inteiroNaoNegativo(String value) {
+        try {
+            return Integer.parseInt(value) >= 0;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private boolean campoWireValido(String value) {
+        return value != null && !value.isEmpty() && value.length() <= 256
+                && value.chars().noneMatch(c -> c == ';' || c == '\r' || c == '\n');
+    }
+
+    private boolean chunkIdValido(String value) {
+        return value != null && value.matches("[0-9a-f]{64}");
+    }
+
+    private long carregarVersaoManifesto() {
+        Path manifestoPath = data.resolve("manifesto.bin");
+        if (!Files.isRegularFile(manifestoPath)) return -1;
+        try {
+            String[] fields = Files.readString(manifestoPath, StandardCharsets.UTF_8).split(";", -1);
+            validarManifesto(fields);
+            return Long.parseLong(fields[1]);
+        } catch (Exception e) {
+            evento("ERRO manifesto persistido: " + e.getMessage());
+            return -1;
+        }
+    }
+
+    private void writeAtomically(Path target, byte[] contents) throws IOException {
+        Path temp = Files.createTempFile(data, "manifesto-", ".tmp");
+        try {
+            Files.write(temp, contents);
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
     private synchronized void processarStore(String wire) {

@@ -82,6 +82,16 @@ class ReplicationTest {
     }
 
     @Test
+    void heartbeatRefleteReducaoDepoisDeApagarUmaCopia() {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> {});
+        registry.onHeartbeat("r1", 80_000, 200_000);
+        registry.reduzirUsados("r1", 10_000);
+        registry.onHeartbeat("r1", 70_000, 200_000);
+
+        assertEquals(70_000, registry.snapshots().get(0).usados());
+    }
+
+    @Test
     void catalogoPersisteCopiasEEstadoDuravel() throws Exception {
         Catalog catalog = new Catalog(temp.resolve("catalogo.txt"));
         catalog.adicionar(new EntradaCatalogo("c".repeat(64), 1, 2, 4096, List.of(), "SELADO"));
@@ -92,6 +102,62 @@ class ReplicationTest {
         assertEquals(List.of("r1", "r2"), loaded.copias("c".repeat(64)));
         assertEquals(1, loaded.contarSubreplicados());
         assertEquals(1, loaded.contarCopias("r1"));
+    }
+
+    @Test
+    void manifestoSerializaCatalogoEAtualizaCopias() throws Exception {
+        Catalog original = new Catalog(temp.resolve("catalogo-original.txt"));
+        String chunkId = "d".repeat(64);
+        original.adicionar(new EntradaCatalogo(chunkId, 10, 12, 4096, List.of(), "SELADO"));
+        original.adicionarReplica(chunkId, "r1");
+        original.adicionarReplica(chunkId, "r2");
+
+        Catalog restored = new Catalog(temp.resolve("catalogo-restaurado.txt"));
+        restored.deManifesto(original.paraManifesto());
+        assertEquals(original.entradas(), restored.entradas());
+        assertTrue(restored.removerReplica(chunkId, "r2"));
+        assertEquals("SELADO", restored.obter(chunkId).estado());
+        assertTrue(restored.adicionarReplica(chunkId, "r3"));
+        assertEquals(List.of("r1", "r3"), restored.copias(chunkId));
+        assertEquals(1, restored.chunksEntre(11, 11).size());
+    }
+
+    @Test
+    void mensagensE2E04CodificamEDecodificamCampos() {
+        byte[] salt = new byte[32];
+        byte[] nonce = new byte[12];
+        byte[] payload = {1, 2, 3};
+        String chunkId = "e".repeat(64);
+        Wire.Data data = new Wire.Data("r1", "p1", chunkId, 1, salt, nonce, payload);
+        assertArrayEquals(payload, Wire.decodeData(data.encode()).dados());
+
+        Wire.Manifesto manifesto = new Wire.Manifesto(3, chunkId, 1, salt, nonce, payload);
+        assertEquals(3, Wire.decodeManifesto(manifesto.encode()).versao());
+        assertEquals("p2", Wire.decodeFetch(new Wire.Fetch("p2", chunkId).encode()).pedido());
+        assertEquals(chunkId, Wire.decodeDelete(new Wire.Delete(chunkId).encode()).chunkId());
+
+        Wire.Inventario inventario = new Wire.Inventario("r1", "p3", List.of(chunkId));
+        assertEquals(List.of(chunkId), Wire.decodeInventario(inventario.encode()).chunkIds());
+        assertEquals("p4", Wire.decodePedidoManifesto(
+                new Wire.PedidoManifesto("p4").encode()).pedido());
+        assertEquals("p5", Wire.decodePedidoInventario(
+                new Wire.PedidoInventario("p5").encode()).pedido());
+        assertArrayEquals(nonce, Wire.decodeDesafioPosse(
+                new Wire.DesafioPosse("p6", chunkId, 4, 12, nonce).encode()).nonce());
+        assertEquals("p7", Wire.decodeRespostaPosse(
+                new Wire.RespostaPosse("r1", "p7", "hash").encode()).pedido());
+    }
+
+    @Test
+    void recuperacaoParcialIndicaLsnsSemChunksNoCatalogo() throws Exception {
+        Catalog catalog = new Catalog(temp.resolve("catalogo-vazio.txt"));
+        Recovery recovery = new Recovery(temp, catalog, new ReplicaRegistry(ignored -> {}),
+                new ReplicaProtocol(), null, new byte[32], ignored -> {});
+
+        Recovery.Resultado result = recovery.recuperarComDetalhes(4, 8);
+
+        assertTrue(result.registos().isEmpty());
+        assertEquals(List.of("4-8"), result.lsnEmFalta());
     }
 
     @Test

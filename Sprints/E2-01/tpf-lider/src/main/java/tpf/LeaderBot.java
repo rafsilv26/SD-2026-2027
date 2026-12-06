@@ -16,6 +16,7 @@ import net.dv8tion.jda.api.requests.GatewayIntent;
 
 import java.util.List;
 import java.nio.file.Path;
+import java.nio.file.Files;
 
 public class LeaderBot extends ListenerAdapter {
 
@@ -27,6 +28,9 @@ public class LeaderBot extends ListenerAdapter {
     private static volatile Catalog catalog;
     private static volatile ReplicatedWriter writer;
     private static volatile HeartbeatMonitor heartbeatMonitor;
+    private static volatile ReplicaProtocol replicaProtocol;
+    private static volatile Reconciler reconciler;
+    private static volatile Recovery recovery;
 
     public LeaderBot(LeaderStore store) {
         this.store = store;
@@ -42,6 +46,9 @@ public class LeaderBot extends ListenerAdapter {
         }
 
         LeaderStore store;
+        boolean recoveryRequired = Files.exists(Path.of("master.key"))
+                && !Files.exists(Path.of("catalogo.txt"))
+                && Files.exists(Path.of("replicas.txt"));
         try {
             Wire.validar();
             store = new LeaderStore();
@@ -54,15 +61,42 @@ public class LeaderBot extends ListenerAdapter {
         try {
             registry = new ReplicaRegistry(store::evento);
             catalog = new Catalog(Path.of("catalogo.txt"));
+            replicaProtocol = new ReplicaProtocol();
             writer = new ReplicatedWriter(registry, catalog, wire -> {
                 int separator = wire.indexOf(';');
                 if (separator > 0 && hub != null)
                     hub.publish(wire.substring(0, separator), wire.substring(separator + 1));
             }, store::evento);
-            hub = new PubSubHub(Path.of("."), store::evento, writer::mensagemReplica);
+            hub = new PubSubHub(Path.of("."), store::evento, (id, message) -> {
+                writer.mensagemReplica(id, message);
+                replicaProtocol.receber(id, message);
+                if (message.startsWith("INVENTARIO;")) {
+                    try {
+                        String[] p = message.split(";", -1);
+                        if (p.length >= 5) {
+                            Wire.Inventario inventory = Wire.decodeInventario(message);
+                            if (!recoveryRequired && reconciler != null)
+                                reconciler.onInventario(id, inventory.chunkIds());
+                        } else if (p.length == 3 && p[1].equals(id)) {
+                            List<String> ids = p[2].isEmpty() ? List.of() : List.of(p[2].split(","));
+                            if (!recoveryRequired && reconciler != null) reconciler.onInventario(id, ids);
+                        }
+                    } catch (Exception e) {
+                        store.evento("ERRO INVENTARIO " + id + " " + e.getMessage());
+                    }
+                }
+            });
+            replicaProtocol.setHub(hub);
             hub.start();
             heartbeatMonitor = new HeartbeatMonitor(registry);
-            store.onChunkSealed(writer::selado);
+            reconciler = new Reconciler(Path.of("."), registry, catalog, writer, replicaProtocol,
+                    store.masterKey(), store::evento);
+            recovery = new Recovery(Path.of("."), catalog, registry, replicaProtocol, reconciler,
+                    store.masterKey(), store::evento);
+            store.onChunkSealed(chunk -> {
+                writer.selado(chunk);
+                reconciler.precalcularDesafios(chunk);
+            });
         } catch (Exception e) {
             System.err.println("ERRO ao iniciar replicação: " + e.getMessage());
             System.exit(1);
@@ -70,6 +104,7 @@ public class LeaderBot extends ListenerAdapter {
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (heartbeatMonitor != null) heartbeatMonitor.close();
+            if (reconciler != null) reconciler.close();
             try {
                 store.close();
             } catch (Exception ignored) {
@@ -88,6 +123,17 @@ public class LeaderBot extends ListenerAdapter {
                 .build();
 
         jda.awaitReady();
+
+        if (recoveryRequired) {
+            try {
+                recovery.recuperarTudo();
+                store.recarregarUltimoLsn();
+            } catch (Exception e) {
+                store.evento("ERRO RECUPERACAO TOTAL " + e.getMessage());
+                System.err.println("ERRO recuperação total: " + e.getMessage());
+            }
+        }
+        if (reconciler != null) reconciler.start();
 
         Guild guild = jda.getGuildById(guildId);
         if (guild == null) {
@@ -169,7 +215,14 @@ public class LeaderBot extends ListenerAdapter {
                 if (replicas.isEmpty()) replicas = "Sem réplicas registadas.";
                 event.reply(replicas + "\nChunks: SELADO " + catalog.contarEstado("SELADO")
                         + ", DURAVEL " + catalog.contarEstado("DURAVEL")
-                        + ", subreplicados " + catalog.contarSubreplicados()).queue();
+                        + ", subreplicados " + catalog.contarSubreplicados()
+                        + "\nCópias: <R " + catalog.contarComCopias(0, Wire.R)
+                        + ", =R " + catalog.contarComCopias(Wire.R, Wire.R + 1)
+                        + ", >R " + catalog.contarComCopias(Wire.R + 1, Integer.MAX_VALUE)
+                        + "\nManifesto v" + (reconciler == null ? 0 : reconciler.versaoManifesto())
+                        + ", reparações em curso " + (reconciler == null
+                        ? 0 : reconciler.reparacoesEmCurso()))
+                        .queue();
             }
 
             case "config" -> {
@@ -177,13 +230,31 @@ public class LeaderBot extends ListenerAdapter {
                     String nRaw = event.getOption("n", "", OptionMapping::getAsString);
                     try {
                         int n = Integer.parseInt(nRaw);
-                        if (n < 1) {
-                            event.reply("Erro: `n` deve ser um número inteiro maior ou igual a 1.").setEphemeral(true).queue();
+                        if (n < Wire.W_MIN) {
+                            event.reply("Erro: `n` deve ser pelo menos W_MIN (" + Wire.W_MIN + ").")
+                                    .setEphemeral(true).queue();
                             return;
                         }
-                        event.reply("/config r recebido: n=" + n + " — ainda não implementado").queue();
+                        Wire.R = n;
+                        if (reconciler != null) {
+                            catalog.recalcularEstados();
+                            reconciler.manifestChanged();
+                            try {
+                                reconciler.publicarManifesto(true);
+                            } catch (Exception e) {
+                                store.evento("ERRO manifesto após /config r " + e.getMessage());
+                                event.reply("R foi alterado, mas não foi possível publicar o manifesto: "
+                                        + e.getMessage()).setEphemeral(true).queue();
+                                return;
+                            }
+                        }
+                        event.reply("Fator de replicação definido para R=" + n
+                                + "; reconciliação em curso.").queue();
                     } catch (NumberFormatException e) {
                         event.reply("Erro: o argumento `n` (\"" + nRaw + "\") deve ser um número inteiro válido.").setEphemeral(true).queue();
+                    } catch (java.io.IOException e) {
+                        event.reply("Erro ao atualizar o catálogo para R=" + nRaw + ": "
+                                + e.getMessage()).setEphemeral(true).queue();
                     }
                 }
             }
@@ -200,7 +271,25 @@ public class LeaderBot extends ListenerAdapter {
                     event.reply("Erro: `de` (" + de + ") não pode ser maior do que `ate` (" + ate + ").").setEphemeral(true).queue();
                     return;
                 }
-                event.reply("/recuperar recebido: de=" + de + ", ate=" + ate + " — ainda não implementado").queue();
+                if (recovery == null) {
+                    event.reply("Recuperação indisponível").setEphemeral(true).queue();
+                    return;
+                }
+                try {
+                    Recovery.Resultado result = recovery.recuperarComDetalhes(de, ate);
+                    String body = result.registos().stream().map(r -> r.lsn() + ": " + r.autor()
+                            + " [" + r.canal() + "] " + r.texto())
+                            .collect(java.util.stream.Collectors.joining("\n"));
+                    if (body.isEmpty()) body = "Nenhum registo encontrado no intervalo.";
+                    body += "\nRéplicas: " + String.join(", ", result.replicas());
+                    if (!result.falhas().isEmpty()) body += "\nFalhas: "
+                            + String.join(" | ", result.falhas());
+                    if (!result.lsnEmFalta().isEmpty()) body += "\nLSN em falta: "
+                            + String.join(", ", result.lsnEmFalta());
+                    event.reply(body.length() > 1900 ? body.substring(0, 1900) : body).queue();
+                } catch (Exception e) {
+                    event.reply("Erro ao recuperar: " + e.getMessage()).setEphemeral(true).queue();
+                }
             }
 
             case "replica-token" -> {

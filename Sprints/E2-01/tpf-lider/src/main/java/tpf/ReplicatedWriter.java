@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -42,12 +43,79 @@ public final class ReplicatedWriter implements AutoCloseable {
         synchronized (transfers) {
             if (transfers.putIfAbsent(chunk.chunkId(), t) != null) return;
         }
+
         try {
             catalog.adicionar(new EntradaCatalogo(chunk.chunkId(), chunk.lsnDe(),
                     chunk.lsnAte(), chunk.tamanho(), java.util.List.of(), "SELADO"));
             iniciarRonda(t);
         } catch (Exception e) {
             logger.accept("ERRO catálogo " + e.getMessage());
+        }
+    }
+
+    public void enviarReparacao(ChunkSelado chunk, String replicaId) {
+        Transfer transfer;
+        synchronized (transfers) {
+            transfer = transfers.computeIfAbsent(chunk.chunkId(), ignored -> new Transfer(chunk));
+        }
+        synchronized (transfer) {
+            transfer.confirmed.addAll(catalog.copias(chunk.chunkId()));
+            if (transfer.confirmed.contains(replicaId) || transfer.pending.containsKey(replicaId)) {
+                registry.libertar(replicaId, chunk.tamanho());
+                return;
+            }
+            transfer.tried.add(replicaId);
+            transfer.pending.put(replicaId, transfer.rounds + 1);
+        }
+        try {
+            String message = "STORE;" + chunk.chunkId() + ";"
+                    + Base64.getEncoder().encodeToString(
+                    chunk.header().getBytes(StandardCharsets.UTF_8))
+                    + ";" + Base64.getEncoder().encodeToString(chunk.ciphertext());
+            logger.accept("STORE " + chunk.chunkId() + " -> " + replicaId);
+            publish.accept("tpf-r-" + replicaId + ";" + message);
+        } catch (RuntimeException e) {
+            synchronized (transfer) { transfer.pending.remove(replicaId); }
+            registry.libertar(replicaId, chunk.tamanho());
+            logger.accept("ERRO STORE reparação " + chunk.chunkId() + " -> "
+                    + replicaId + ": " + e.getMessage());
+            return;
+        }
+        timers.schedule(() -> {
+            synchronized (transfer) {
+                if (transfer.pending.remove(replicaId) != null) {
+                    registry.libertar(replicaId, chunk.tamanho());
+                    logger.accept("ACK_TIMEOUT " + chunk.chunkId() + " " + replicaId);
+                }
+            }
+        }, Wire.ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    public int reparacoesEnCurso() {
+        synchronized (transfers) {
+            return transfers.values().stream().mapToInt(t -> {
+                synchronized (t) { return t.pending.size(); }
+            }).sum();
+        }
+    }
+
+    public Set<String> replicasPendentes(String chunkId) {
+        synchronized (transfers) {
+            Transfer transfer = transfers.get(chunkId);
+            if (transfer == null) return Set.of();
+            synchronized (transfer) { return Set.copyOf(transfer.pending.keySet()); }
+        }
+    }
+
+    public void confirmarInventario(String chunkId, String replicaId, long tamanho) {
+        synchronized (transfers) {
+            Transfer transfer = transfers.get(chunkId);
+            if (transfer == null) return;
+            synchronized (transfer) {
+                if (transfer.pending.remove(replicaId) != null)
+                    registry.libertar(replicaId, tamanho);
+                transfer.confirmed.add(replicaId);
+            }
         }
     }
 
@@ -89,13 +157,19 @@ public final class ReplicatedWriter implements AutoCloseable {
     public void mensagemReplica(String authenticatedId, String message) {
         String[] p = message.split(";", -1);
         try {
-            if (p.length == 4 && p[0].equals("HB") && p[1].equals(authenticatedId)) {
+            if ((p.length == 4 || p.length == 5) && p[0].equals("HB")
+                    && p[1].equals(authenticatedId)) {
                 registry.onHeartbeat(authenticatedId, Long.parseLong(p[2]), Long.parseLong(p[3]));
             } else if (p.length >= 3 && p[0].equals("INVENTARIO") && p[1].equals(authenticatedId)) {
-                registry.inventario(authenticatedId, p.length == 3 || p[2].isEmpty()
-                        ? 0 : p[2].split(",").length);
+                int count;
+                if (p.length >= 5) count = Integer.parseInt(p[3]);
+                else count = p.length == 3 || p[2].isEmpty() ? 0 : p[2].split(",").length;
+                registry.inventario(authenticatedId, count);
             } else if (p.length == 4 && p[0].equals("ACK")) {
                 aceitarAck(authenticatedId, p[1], p[2], p[3]);
+            } else if (p[0].equals("DATA") || p[0].equals("MANIFESTO")
+                    || p[0].equals("POSSE")) {
+                return;
             } else {
                 logger.accept("ERRO mensagem de réplica inválida " + authenticatedId);
             }
@@ -136,8 +210,13 @@ public final class ReplicatedWriter implements AutoCloseable {
     private void expirar(Transfer t, int round) {
         synchronized (t) {
             if (t.rounds != round) return;
-            for (String id : t.pending.keySet()) registry.libertar(id, t.chunk.tamanho());
-            t.pending.clear();
+            List<String> expired = t.pending.entrySet().stream()
+                    .filter(entry -> entry.getValue() == round)
+                    .map(Map.Entry::getKey).toList();
+            for (String id : expired) {
+                t.pending.remove(id);
+                registry.libertar(id, t.chunk.tamanho());
+            }
         }
         iniciarRonda(t);
     }

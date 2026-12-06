@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class Catalog {
     private final Path ficheiro;
@@ -60,6 +61,104 @@ public final class Catalog {
     public synchronized List<String> copias(String chunkId) {
         EntradaCatalogo entrada = entradas.get(chunkId);
         return entrada == null ? List.of() : entrada.replicas();
+    }
+
+    public synchronized boolean adicionarReplica(String chunkId, String replica) throws IOException {
+        EntradaCatalogo atual = entradas.get(chunkId);
+        if (atual == null || atual.replicas().contains(replica)) return false;
+        List<String> replicas = new ArrayList<>(atual.replicas());
+        replicas.add(replica);
+        substituir(atual, new EntradaCatalogo(chunkId, atual.lsnDe(), atual.lsnAte(),
+                atual.tamanho(), replicas, estado(replicas.size())));
+        return true;
+    }
+
+    public synchronized boolean removerReplica(String chunkId, String replica) throws IOException {
+        EntradaCatalogo atual = entradas.get(chunkId);
+        if (atual == null || !atual.replicas().contains(replica)) return false;
+        List<String> replicas = new ArrayList<>(atual.replicas());
+        replicas.remove(replica);
+        substituir(atual, new EntradaCatalogo(chunkId, atual.lsnDe(), atual.lsnAte(),
+                atual.tamanho(), replicas, estado(replicas.size())));
+        return true;
+    }
+
+    public synchronized List<EntradaCatalogo> chunksEntre(long lsnDe, long lsnAte) {
+        return entradas.values().stream().filter(e -> e.lsnAte() >= lsnDe && e.lsnDe() <= lsnAte)
+                .toList();
+    }
+
+    public synchronized List<String> copiasNaoMortas(String chunkId, ReplicaRegistry registry) {
+        Set<String> vivas = registry.snapshots().stream()
+                .filter(r -> r.estado() != ReplicaRegistry.Estado.MORTA)
+                .map(ReplicaRegistry.Snapshot::id).collect(java.util.stream.Collectors.toSet());
+        return copias(chunkId).stream().filter(vivas::contains).toList();
+    }
+
+    public synchronized byte[] paraManifesto() {
+        return entradas.values().stream().map(EntradaCatalogo::linha)
+                .collect(java.util.stream.Collectors.joining("\n")).getBytes(StandardCharsets.UTF_8);
+    }
+
+    public synchronized void deManifesto(byte[] manifesto) throws IOException {
+        Map<String, EntradaCatalogo> anteriores = new LinkedHashMap<>(entradas);
+        entradas.clear();
+        try {
+            String texto = new String(manifesto, StandardCharsets.UTF_8);
+            for (String line : texto.split("\\R")) {
+                if (line.isBlank()) continue;
+                String[] p = line.split(";", -1);
+                if (p.length != 6) throw new IOException("Linha inválida no manifesto");
+                List<String> replicas = p[4].isEmpty() ? List.of() : List.of(p[4].split(",", -1));
+                EntradaCatalogo entrada = new EntradaCatalogo(p[0], Long.parseLong(p[1]),
+                        Long.parseLong(p[2]), Long.parseLong(p[3]), replicas, p[5]);
+                if (entradas.putIfAbsent(entrada.chunkId(), entrada) != null)
+                    throw new IOException("Chunk duplicado no manifesto");
+            }
+        } catch (RuntimeException | IOException e) {
+            entradas.clear();
+            entradas.putAll(anteriores);
+            if (e instanceof IOException io) throw io;
+            throw new IOException("Manifesto inválido", e);
+        }
+    }
+
+    public synchronized int contarComCopias(int minimoInclusivo, int maximoExclusivo) {
+        return (int) entradas.values().stream().filter(e -> e.replicas().size() >= minimoInclusivo
+                && e.replicas().size() < maximoExclusivo).count();
+    }
+
+    public synchronized void substituirTudo(List<EntradaCatalogo> novas) throws IOException {
+        Map<String, EntradaCatalogo> anteriores = new LinkedHashMap<>(entradas);
+        entradas.clear();
+        novas.forEach(e -> entradas.put(e.chunkId(), e));
+        try { gravarAtomico(); }
+        catch (IOException e) {
+            entradas.clear();
+            entradas.putAll(anteriores);
+            throw e;
+        }
+    }
+
+    public synchronized void recalcularEstados() throws IOException {
+        List<EntradaCatalogo> recalculadas = entradas.values().stream().map(entry ->
+                new EntradaCatalogo(entry.chunkId(), entry.lsnDe(), entry.lsnAte(),
+                        entry.tamanho(), entry.replicas(), estado(entry.replicas().size())))
+                .toList();
+        substituirTudo(recalculadas);
+    }
+
+    private void substituir(EntradaCatalogo anterior, EntradaCatalogo nova) throws IOException {
+        entradas.put(nova.chunkId(), nova);
+        try { gravarAtomico(); }
+        catch (IOException e) {
+            entradas.put(anterior.chunkId(), anterior);
+            throw e;
+        }
+    }
+
+    private String estado(int copias) {
+        return copias >= Wire.ackNecessarios() ? "DURAVEL" : "SELADO";
     }
     public synchronized long contarEstado(String estado) {
         return entradas.values().stream().filter(e -> e.estado().equals(estado)).count();

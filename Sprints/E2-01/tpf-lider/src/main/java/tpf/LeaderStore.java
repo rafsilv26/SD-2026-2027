@@ -82,6 +82,10 @@ public final class LeaderStore implements AutoCloseable {
         return masterKey.clone();
     }
 
+    public synchronized void recarregarUltimoLsn() throws IOException {
+        lerUltimoLsn();
+    }
+
     private void lerUltimoLsn() throws IOException {
         ultimoLsn = 0;
         if (!Files.exists(registos)) {

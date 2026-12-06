@@ -176,3 +176,124 @@ o scheduler de heartbeat lê os contadores voláteis.
 - `E2-03-Heartbeat-Colocacao.puml` — heartbeats, estados e reservas de capacidade.
 - `E2-03-Arquitetura-Classes.puml` — classes e relações entre líder e réplica.
 - `E2-03-Comandos-Discord.puml` — comandos administrativos de tokens, estado e remoção.
+
+## Sprint E2-04 — manutenção e recuperação
+
+### Protocolo e parâmetros
+
+O líder e as réplicas acrescentam `FETCH`, `DATA`, `DELETE`, `MANIFESTO`,
+`MANIFESTO?`, `INVENTARIO?`, `INVENTARIO`, `POSSE?` e `POSSE`. Pedidos incluem
+um UUID para associar respostas e descartar respostas tardias. O hub associa
+respostas à identidade autenticada da ligação antes de as entregar ao protocolo.
+Os dados de chunks e manifestos permanecem cifrados nas réplicas.
+
+Os parâmetros E2-04 aceitam `-Dtpf.reconciliacao`,
+`-Dtpf.manifesto`, `-Dtpf.esperaManifesto` e `-Dtpf.reparacoes`;
+os desafios usam `DESAFIOS_POR_CHUNK=8` e `DESAFIO_BYTES=1024`.
+`MANIFESTO_MS` usa 30000 ms: limita a publicação periódica a duas por minuto
+quando o catálogo não muda, sem atrasar publicações causadas por alterações.
+O manifesto é o catálogo em UTF-8 no formato de linhas já usado em
+`catalogo.txt` (`chunkId;lsnDe;lsnAte;tamanho;replicas;estado`), cifrado por
+`ChunkCrypto`; o hash identifica os bytes cifrados. A versão crescente fica em
+`manifesto.version`. Os desafios são persistidos em `desafios.txt` como
+`chunkId;inicio;comprimento;nonceBase64;sha256(nonce||bytes)` e os já usados
+em `desafios-usados.txt`.
+
+### Manutenção e recuperação
+
+O `Reconciler` executa reparação, remoção de excesso, um desafio de posse e
+publicação do manifesto por ronda. Conta cópias em réplicas `VIVA` ou
+`SUSPEITA`; para reparar, usa primeiro `selados/` e, na sua ausência, pede um
+`FETCH` e valida o hash antes de reenviar. O inventário incorpora cópias
+conhecidas e apaga da réplica chunks desconhecidos. `DELETE` e a atualização do
+catálogo são refletidos no evento `REMOVIDO`.
+
+`/recuperar <de> <ate>` pede os chunks apenas às réplicas, ordenadas pelo
+heartbeat mais recente. Cada resposta é validada pelo SHA-256 antes de
+`ChunkCrypto.open` validar a tag GCM; uma falha tenta a cópia seguinte e gera
+`INTEGRIDADE`. Na recuperação total, o líder recolhe manifestos durante
+`ESPERA_MANIFESTO_MS`, ignora hashes/tags inválidos e escolhe a versão mais
+alta válida. Aplica inventários, recupera os chunks, e substitui
+`registos.log` e `catalogo.txt` atomicamente. Após o último LSN recuperado, a
+numeração prossegue no seguinte.
+
+A janela nominal de perda é `SELAGEM_MS + ACK_TIMEOUT_MS`: com os valores
+base de 5000 ms e 4000 ms, cerca de 9 s. Inclui os registos ainda no chunk
+aberto ou selados sem quórum durável; não é uma promessa de limite para
+indisponibilidade prolongada ou várias rondas de timeout.
+
+### Concorrência
+
+| Estado partilhado | Sincronização |
+|---|---|
+| Catálogo em memória e respetiva persistência | Métodos `synchronized` de `Catalog`; cada alteração escreve um temporário e faz `ATOMIC_MOVE`. Um ACK termina `Catalog.confirmar` antes de o reconciliador obter um snapshot por `entradas()`. |
+| Réplicas, heartbeats, reservas e ocupação | Métodos `synchronized` de `ReplicaRegistry`; alterações de ACK, heartbeat e reserva são serializadas. |
+| Transferências e respostas | `ReplicatedWriter` protege transferências; `ReplicaProtocol` correlaciona respostas com mapas concorrentes e futures por pedido. |
+| Agendamento de manutenção | Um `ScheduledExecutorService` de uma thread executa as rondas do `Reconciler`; acesso ao catálogo continua sincronizado com callbacks do hub. |
+| Registos e LSN | `LeaderStore` sincroniza registo e selagem. A recuperação total só corre no arranque, antes de aceitar comandos de registo. |
+
+O reconciliador não lê diretamente o mapa interno: `Catalog.entradas()` devolve
+uma cópia imutável enquanto detém o mesmo monitor que o ACK usa para atualizar
+e persistir a entrada. Assim, não observa a entrada a meio da atualização.
+
+### Questões de reflexão
+
+- **Porque o catálogo é necessário:** chunks isolados são bytes cifrados sem
+  mapeamento para intervalos LSN nem lista de cópias. O catálogo fornece essa
+  estrutura, indispensável para localizar e ordenar os dados; o manifesto
+  conserva-a cifrada para recuperação total.
+- **Manifesto antigo e autenticidade:** ao regressar com v1, a réplica continua
+  a anunciar chunks do inventário, mas o líder escolhe o manifesto autenticado
+  de versão superior. Um manifesto falso falha o hash ou a tag AES-GCM; a
+  réplica não possui a master key para o criar.
+- **Zero-knowledge:** o manifesto expõe à réplica apenas bytes cifrados, sem
+  conteúdo dos registos, chave mestra ou catálogo legível.
+- **Hash do texto cifrado:** o identificador verifica os bytes armazenados sem
+  expor igualdade/conteúdo em claro; calcular sobre texto claro permitiria
+  correlação e não verificaria a representação efetivamente replicada.
+- **Verificação:** `ChunkCrypto` constrói o AAD e autentica GCM;
+  `Recovery.decode` compara o SHA-256 com `chunkId` antes de abrir o chunk.
+  `Recovery.recuperarTudo` valida hash/tag de cada manifesto e mantém a versão
+  válida mais alta.
+- **Concorrência do ACK:** uma leitura durante a atualização poderia combinar
+  o estado antigo com a nova lista de réplicas e decidir uma reparação indevida.
+  O monitor de `Catalog` cobre tanto a mutação como a persistência e o snapshot.
+- **Réplicas suspeitas:** contam para evitar reparações duplicadas durante uma
+  pausa/rede instável; a Falha 4 (contar apenas `VIVA`) deve demonstrar o custo
+  de ignorar cópias que continuam presentes.
+- **Falha do líder:** a perda esperada é o chunk aberto e chunks sem quórum
+  `DURAVEL`, dentro da janela nominal de cerca de 9 s com os valores base.
+- **Desafios de posse:** são gerados pelo líder com nonce aleatório e nunca
+  reutilizados; a réplica responde por hash dos bytes e não pode prever o
+  desafio nem forjar bytes diferentes.
+- **Vários líderes:** candidatos com a mesma master key introduziriam
+  concorrência em versões de manifesto, colocação e LSN. Seria necessário um
+  protocolo de eleição/consenso e fencing, fora do âmbito deste trabalho.
+
+### Experiências e secção 13
+
+As experiências exigem quatro réplicas, processos Discord e falhas injetadas.
+Não foram executadas nesta implementação; os resultados abaixo ficam
+explicitamente pendentes e não devem ser interpretados como medições.
+
+| Ensaio | Métricas/resultados |
+|---|---|
+| 11(a) | Pendente: recuperação 1–90, manifesto antigo, remoção de excesso e perda esperada de 91–95. |
+| 11(b) | Pendente: ocupação e desvio-padrão para α = 0, 1 e 2. |
+| 11(c) | Pendente: início/duração da reparação, chunks reparados e excesso após regresso. |
+| 11(d) | Pendente: convergência para R = 2, 4, 3 e colocação na réplica E. |
+| 11(e), 11(e) variante | Pendente: registos perdidos, janela de durabilidade e seleção do manifesto mais alto. |
+| 11(f) | Pendente: deteção de corrupção/remoção e perda após recuperação. |
+
+| Falha injetada | Escritas aceites, mínimo de cópias, perdas, deteção e reposição |
+|---|---|
+| 1 — reserva desativada | Pendente de execução e ArquivoCheck. |
+| 2 — hash em claro | Pendente de execução e ArquivoCheck. |
+| 3 — ACK antes de gravar | Pendente de execução e ArquivoCheck. |
+| 4 — ignorar SUSPEITA | Pendente de execução e ArquivoCheck. |
+| 5 — primeiro manifesto | Pendente de execução e ArquivoCheck. |
+| 6 — nonce fixo | Pendente de execução e ArquivoCheck. |
+
+O executável independente `Sprints/E2-01/arquivo-check` analisa pastas do
+líder/réplicas e `falhas.txt`; a sua execução não substitui os ensaios de
+integração nem o preenchimento destas medições.
