@@ -70,8 +70,20 @@ public final class LeaderStore implements AutoCloseable {
         chunk.forceSeal();
     }
 
+    public void onChunkSealed(java.util.function.Consumer<ChunkSelado> listener) {
+        chunk.onSealed(listener);
+    }
+
+    public void evento(String linha) {
+        appendEvent(System.currentTimeMillis() + ";" + linha);
+    }
+
     public byte[] masterKey() {
         return masterKey.clone();
+    }
+
+    public synchronized void recarregarUltimoLsn() throws IOException {
+        lerUltimoLsn();
     }
 
     private void lerUltimoLsn() throws IOException {
@@ -118,7 +130,7 @@ public final class LeaderStore implements AutoCloseable {
         return key;
     }
 
-    private void appendEvent(String linha) {
+    private synchronized void appendEvent(String linha) {
         try (FileChannel channel = FileChannel.open(eventos,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                 StandardOpenOption.APPEND)) {

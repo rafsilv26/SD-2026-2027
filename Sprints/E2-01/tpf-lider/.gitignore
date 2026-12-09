@@ -2,5 +2,6 @@ target/
 .idea/
 *.iml
 .env
+master.key
 config.properties
 master.key

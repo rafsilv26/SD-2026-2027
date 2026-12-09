@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -19,6 +20,7 @@ public final class Chunk implements AutoCloseable {
     private final byte[] masterKey;
     private final Path selados;
     private final Consumer<String> eventLogger;
+    private volatile Consumer<ChunkSelado> onSealed = ignored -> {};
     private final ScheduledExecutorService timer;
     private final List<Registo> records = new ArrayList<>();
     private long firstInstantNanos;
@@ -29,6 +31,10 @@ public final class Chunk implements AutoCloseable {
         this.eventLogger = eventLogger;
         this.timer = Executors.newSingleThreadScheduledExecutor();
         this.timer.scheduleAtFixedRate(this::checkSeal, 100, 100, TimeUnit.MILLISECONDS);
+    }
+
+    public void onSealed(Consumer<ChunkSelado> listener) {
+        onSealed = listener == null ? ignored -> {} : listener;
     }
 
     public synchronized void add(Registo registo) throws Exception {
@@ -62,21 +68,37 @@ public final class Chunk implements AutoCloseable {
         }
 
         byte[] plaintext = serializar(records);
-        Sealed sealed = ChunkCrypto.seal(plaintext, masterKey);
-        Files.write(selados.resolve(sealed.chunkId() + ".bin"),
-                sealed.ciphertext(), StandardOpenOption.CREATE_NEW);
+        Sealed sealed = ChunkCrypto.sealChunk(plaintext, masterKey);
+        Path bin = selados.resolve(sealed.chunkId() + ".bin");
+        Path binTmp = Files.createTempFile(selados, sealed.chunkId(), ".bin.tmp");
+        Files.write(binTmp, sealed.ciphertext(), StandardOpenOption.TRUNCATE_EXISTING);
 
         String header = Wire.KEY_VERSION + ";"
                 + Base64.getEncoder().encodeToString(sealed.salt()) + ";"
                 + Base64.getEncoder().encodeToString(sealed.nonce());
-        Files.writeString(selados.resolve(sealed.chunkId() + ".hdr"), header,
-                StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
+        Path hdr = selados.resolve(sealed.chunkId() + ".hdr");
+        Path hdrTmp = Files.createTempFile(selados, sealed.chunkId(), ".hdr.tmp");
+        Files.writeString(hdrTmp, header, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
+        boolean binInstalado = false;
+        try {
+            Files.move(binTmp, bin, StandardCopyOption.ATOMIC_MOVE);
+            binInstalado = true;
+            Files.move(hdrTmp, hdr, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            if (binInstalado) Files.deleteIfExists(bin);
+            throw e;
+        } finally {
+            Files.deleteIfExists(binTmp);
+            Files.deleteIfExists(hdrTmp);
+        }
 
         long primeiro = records.get(0).lsn();
         long ultimo = records.get(records.size() - 1).lsn();
         eventLogger.accept(System.currentTimeMillis() + ";SELADO;"
                 + sealed.chunkId() + ";lsn=" + primeiro + "-" + ultimo
                 + ";tamanho=" + plaintext.length);
+        onSealed.accept(new ChunkSelado(sealed.chunkId(), primeiro, ultimo,
+                sealed.ciphertext(), header));
         records.clear();
         firstInstantNanos = 0;
     }
